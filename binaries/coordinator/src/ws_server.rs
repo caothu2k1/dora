@@ -10,7 +10,7 @@ use axum::{
     routing::get,
 };
 use dora_core::uhlc::HLC;
-use dora_message::auth::AuthToken;
+use dora_message::{MAX_CONTROL_MESSAGE_BYTES, auth::AuthToken};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -19,9 +19,6 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc};
 use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
-
-/// Maximum message size for control plane JSON messages (1 MiB).
-const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Maximum concurrent WebSocket connections.
 const MAX_WS_CONNECTIONS: usize = 256;

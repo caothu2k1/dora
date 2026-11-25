@@ -12,6 +12,10 @@ pub use uhlc;
 /// which bypasses this limit via zero-copy IPC.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum message size for control plane JSON messages (1 MiB), from a CLI
+/// or a daemon. The coordinator closes a connection that sends a bigger one.
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;
+
 /// Read timeout for TCP/socket connections (30 seconds).
 pub const TCP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

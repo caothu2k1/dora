@@ -435,7 +435,7 @@ CLI                    WsSession              Coordinator
 
 | Constant | Value | File | Purpose |
 |----------|-------|------|---------|
-| `MAX_CONTROL_MESSAGE_BYTES` | 1 MiB (1,048,576) | `ws_server.rs` | Max WebSocket frame size |
+| `MAX_CONTROL_MESSAGE_BYTES` | 1 MiB (1,048,576) | `dora-message` | Max WebSocket frame size |
 | `MAX_WS_CONNECTIONS` | 256 | `ws_server.rs` | Tower concurrency limit |
 
 ### Server setup

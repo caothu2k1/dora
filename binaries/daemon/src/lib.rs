@@ -2416,15 +2416,12 @@ impl Daemon {
                         let working_dir = working_dir.clone();
                         tokio::spawn(async move {
                             let logs = async {
-                                let mut file =
-                                    File::open(log::log_path(&working_dir, &dataflow_id, &node_id))
-                                        .await
-                                        .wrap_err(format!(
-                                            "Could not open log file: {:#?}",
-                                            log::log_path(&working_dir, &dataflow_id, &node_id)
-                                        ))?;
+                                let path = log::log_path(&working_dir, &dataflow_id, &node_id);
+                                let mut file = File::open(&path)
+                                    .await
+                                    .wrap_err(format!("Could not open log file: {path:#?}"))?;
 
-                                let mut contents = match tail {
+                                let contents = match tail {
                                     None | Some(0) => {
                                         let mut contents = vec![];
                                         file.read_to_end(&mut contents).await.map(|_| contents)
@@ -2432,6 +2429,7 @@ impl Daemon {
                                     Some(tail) => read_last_n_lines(&mut file, tail).await,
                                 }
                                 .wrap_err("Could not read last n lines of log file")?;
+                                let mut contents = cap_logs_reply(contents, &node_id, &path);
                                 if !contents.ends_with(b"\n") {
                                     // Append newline for better readability
                                     contents.push(b'\n');
@@ -6373,6 +6371,38 @@ fn apply_state_catch_up_entries(
     applied_through
 }
 
+/// The most of a log one `Logs` reply carries. serde_json writes each byte as a
+/// number of up to three digits and a comma, so a reply this size, its first
+/// line and envelope included, stays under `MAX_CONTROL_MESSAGE_BYTES`.
+const MAX_LOGS_REPLY_BYTES: usize = (dora_message::MAX_CONTROL_MESSAGE_BYTES - 64 * 1024) / 4;
+
+/// The tail of a node's log that fits one `Logs` reply, behind a note naming
+/// the file. A bigger reply drops this daemon's coordinator link, and every
+/// node then stalls until the coordinator's wait for the reply times out.
+fn cap_logs_reply(contents: Vec<u8>, node_id: &NodeId, path: &Path) -> Vec<u8> {
+    if contents.len() <= MAX_LOGS_REPLY_BYTES {
+        return contents;
+    }
+    let cut = contents.len() - MAX_LOGS_REPLY_BYTES;
+    let start = memchr::memchr(b'\n', &contents[cut..]).map_or(cut, |i| cut + i + 1);
+    // In the daemon's JSONL form, so the CLI shows it rather than dropping it.
+    let note = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "level": "warn",
+        "node": node_id.to_string(),
+        "msg": format!(
+            "showing the last {} of {} bytes of this log; the whole log is {}",
+            contents.len() - start,
+            contents.len(),
+            path.display()
+        ),
+    });
+    let mut reply = note.to_string().into_bytes();
+    reply.push(b'\n');
+    reply.extend_from_slice(&contents[start..]);
+    reply
+}
+
 async fn read_last_n_lines(file: &mut File, mut tail: usize) -> io::Result<Vec<u8>> {
     let mut pos = file.seek(io::SeekFrom::End(0)).await?;
 
@@ -9701,6 +9731,38 @@ mod planned_stop_exit_tests {
 mod log_tail_tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn cap_logs_reply_sends_a_big_logs_tail_within_the_coordinators_cap() {
+        let node = NodeId::from("media2".to_string());
+        let path = Path::new("/out/log_media2.jsonl");
+        assert_eq!(cap_logs_reply(b"a\n".to_vec(), &node, path), b"a\n");
+
+        // 'z' serializes as "122,", the widest a byte gets in the reply's JSON.
+        let line = format!("{}\n", "z".repeat(99));
+        let log = line.repeat(3_000).into_bytes();
+        let wire = |contents: Vec<u8>| {
+            let reply = serde_json::to_value(DaemonCoordinatorReply::Logs(Ok(contents))).unwrap();
+            let response = dora_message::ws_protocol::WsResponse::ok(Uuid::new_v4(), reply);
+            serde_json::to_vec(&response).unwrap().len()
+        };
+        assert!(wire(log.clone()) > dora_message::MAX_CONTROL_MESSAGE_BYTES);
+
+        let reply = cap_logs_reply(log, &node, path);
+        assert!(wire(reply.clone()) <= dora_message::MAX_CONTROL_MESSAGE_BYTES);
+        let text = String::from_utf8(reply).unwrap();
+        let mut lines = text.lines();
+        let note: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(note["level"], "warn");
+        assert_eq!(note["node"], "media2");
+        assert!(
+            note["msg"]
+                .as_str()
+                .unwrap()
+                .contains("/out/log_media2.jsonl")
+        );
+        assert!(lines.all(|l| l == &line[..99]));
+    }
 
     #[tokio::test]
     async fn read_last_n_lines_handles_huge_tail_without_overflow() {
