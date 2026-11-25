@@ -753,4 +753,23 @@ mod send_and_receive_tests {
             "error should carry the daemon's message, got: {err}"
         );
     }
+
+    #[tokio::test]
+    async fn a_request_fails_at_once_when_its_connection_clears_its_pending_replies() {
+        // `handle_daemon_ws` clears the map when the daemon's WS closes.
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        let pending: Arc<Mutex<HashMap<Uuid, oneshot::Sender<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let conn = DaemonConnection::new(tx, pending.clone(), BTreeMap::new());
+
+        let request = tokio::spawn(async move { conn.send_and_receive(b"{}").await });
+        rx.recv().await.expect("request should be sent");
+        pending.lock().await.clear();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), request)
+            .await
+            .expect("the request still waits for its reply")
+            .unwrap();
+        assert!(result.is_err());
+    }
 }

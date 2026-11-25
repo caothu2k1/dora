@@ -48,7 +48,7 @@ pub(crate) async fn handle_daemon_ws(
                     }
                     Ok(_) => continue,
                     Err(e) => {
-                        tracing::trace!("WS daemon connection error: {e}");
+                        tracing::warn!("WS daemon connection error: {e}");
                         break;
                     }
                 };
@@ -90,6 +90,11 @@ pub(crate) async fn handle_daemon_ws(
             }
         }
     }
+
+    // Fail every request still waiting on this connection now, not at its
+    // 30 s timeout: the main loop awaits it and serves nothing meanwhile, the
+    // daemon's re-registration included, so every node would go without events.
+    pending_replies.lock().await.clear();
 
     // Emit DaemonExit on WS close for immediate cleanup.
     // Only emit if we also have a connection_id — they are always set together,
