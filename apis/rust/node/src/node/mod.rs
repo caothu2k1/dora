@@ -1662,6 +1662,7 @@ impl DoraNode {
             }
         }
 
+        let correlated = carries_pattern_correlation(&parameters);
         let metadata = Metadata::from_parameters(self.clock.new_timestamp(), parameters);
 
         let finalized = sample.map(|sample| sample.finalize());
@@ -1697,13 +1698,17 @@ impl DoraNode {
         // `StartupHandshake`). Everything else takes the reliable daemon path:
         // no zenoh session (interactive/testing mode), an output the daemon
         // pinned there (a consumer on another daemon needs inter-daemon
-        // forwarding, which only daemon-path sends feed — #2738), or an output
+        // forwarding, which only daemon-path sends feed — #2738), an output
         // whose handshake did not complete before `init` returned and is
-        // therefore frozen there for the run. An SHM-backed sample is moved
-        // straight into zenoh's `put` (no extra copy); only the daemon path
-        // copies it out into a `DataMessage::Vec`.
+        // therefore frozen there for the run, and any correlated message (a
+        // service request or response, an action goal, feedback or result):
+        // the direct publishers are declared `CongestionControl::Drop`, and a
+        // burst lost some of these with no log, each one stranding its caller
+        // for its whole deadline. An SHM-backed sample is moved straight into
+        // zenoh's `put` (no extra copy); only the daemon path copies it out
+        // into a `DataMessage::Vec`.
         let delivery = match finalized {
-            Some(finalized) if self.output_direct_ready(&output_id) => {
+            Some(finalized) if self.output_direct_ready(&output_id) && !correlated => {
                 tracing::trace!(
                     output = %output_id,
                     size = finalized.byte_len(),
@@ -1760,16 +1765,17 @@ impl DoraNode {
                 // The daemon/TCP path serializes the whole message; an oversized
                 // IPC payload would otherwise fail deep in the transport with a
                 // generic error. Reject it here with a clear, output-specific
-                // message. Large payloads are expected to reach a zenoh
-                // subscriber instead, which has no such limit.
+                // message. Large uncorrelated payloads are expected to reach a
+                // zenoh subscriber instead, which has no such limit.
                 if let Some(DataMessage::Vec(v)) = &data
                     && v.len() > dora_message::MAX_MESSAGE_BYTES
                 {
                     return Err(NodeError::Output(format!(
                         "output \"{output_id}\": IPC-encoded message is {} bytes, exceeding \
-                         the {}-byte daemon transport limit (the output is on the daemon \
-                         path: pinned for a consumer on another daemon, its startup \
-                         handshake did not complete, or no zenoh route is available)",
+                         the {}-byte daemon transport limit (the message is on the daemon \
+                         path: a correlated service or action message, an output pinned \
+                         for a consumer on another daemon, a startup handshake that did \
+                         not complete, or no zenoh route available)",
                         v.len(),
                         dora_message::MAX_MESSAGE_BYTES,
                     )));
@@ -2690,8 +2696,8 @@ impl std::fmt::Debug for DataSample {
 /// Kept separate from [`DataMessage`] so SHM buffers stay out of the
 /// `Serialize`/`Deserialize` TCP path: the zenoh data plane moves an `Shm`
 /// buffer straight into `put` (zero extra copy), while the daemon fallback
-/// converts to [`DataMessage::Vec`], copying out of shared memory only when the
-/// zenoh path could not deliver.
+/// converts to [`DataMessage::Vec`], copying out of shared memory, when the
+/// message takes the daemon path.
 enum FinalizedSample {
     Vec(AVec<u8, ConstAlign<128>>),
     Shm(zenoh::shm::ZShmMut),
@@ -2707,7 +2713,7 @@ impl FinalizedSample {
 
     /// Convert into a TCP-transportable [`DataMessage`]. For the `Shm` arm this
     /// copies the payload out of shared memory into a heap buffer; it runs only
-    /// on the daemon fallback (no matching zenoh subscriber / no session).
+    /// on the daemon path.
     fn into_data_message(self) -> DataMessage {
         match self {
             FinalizedSample::Vec(v) => DataMessage::Vec(v),
@@ -2919,7 +2925,8 @@ pub(crate) use dora_message::metadata::carries_pattern_correlation;
 /// request-reply messages (`request_id`/`goal_id`/`goal_status`) multiplex
 /// response schemas per request and must travel as full self-describing streams
 /// so each decodes standalone; streaming chunks share one schema and stay
-/// eligible. See the rationale at the call site in `zenoh_publish`.
+/// eligible. See the rationale at the call site in `zenoh_publish`. Correlated
+/// messages take the daemon path today; the check keeps this safe if they return.
 fn schema_once_eligible(
     payload_len: usize,
     zero_copy_threshold: usize,
